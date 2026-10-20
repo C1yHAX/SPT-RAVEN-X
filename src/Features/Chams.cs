@@ -38,25 +38,31 @@ internal class Chams : ToggleFeature
 	public Color LootColor { get; set; } = new(0.30f, 0.85f, 0.90f, 0.85f);
 
 	private const float RefreshInterval = 0.2f;
-	private const CameraEvent RenderEvent = CameraEvent.BeforeImageEffects;
+	private const string MaterialPrefix = "RavenCham";
 
-	private readonly Dictionary<string, MaterialPair> _styles = new(StringComparer.OrdinalIgnoreCase);
+	private readonly Dictionary<string, Style> _styles = new(StringComparer.OrdinalIgnoreCase);
 	private readonly HashSet<string> _usedStyles = new(StringComparer.OrdinalIgnoreCase);
-	private readonly HashSet<int> _rendererIds = [];
 	private readonly List<string> _staleStyles = [];
+	private readonly HashSet<Material> _ownMaterials = [];
+
+	private readonly Dictionary<Renderer, Material[]> _originals = [];
+	private readonly HashSet<Renderer> _wanted = [];
+	private readonly List<Renderer> _released = [];
 	private readonly List<Renderer> _rendererBuffer = [];
+	private readonly List<Material> _materialBuffer = [];
 
 	private List<RoleSetting> _roleColors = [];
 	private Dictionary<string, RoleSetting>? _roleIndex;
 	private Shader? _shader;
-	private Camera? _camera;
-	private CommandBuffer? _commands;
 	private float _nextRefresh;
 
-	private sealed class MaterialPair
+	private sealed class Style
 	{
 		public Material Visible = null!;
 		public Material Occluded = null!;
+		public Material Always = null!;
+		public Material[] Single = [];
+		public readonly Dictionary<int, Material[]> Multi = [];
 	}
 
 	[ConfigurationProperty(Browsable = false)]
@@ -70,6 +76,8 @@ internal class Chams : ToggleFeature
 		}
 	}
 
+	public RoleSetting RoleFor(string key) => RoleCatalog.Resolve(RoleColors, ref _roleIndex, key);
+
 	protected override void UpdateWhenEnabled()
 	{
 		var state = GameState.Current;
@@ -77,23 +85,19 @@ internal class Chams : ToggleFeature
 
 		if (state == null || !player.IsValid())
 		{
-			ResetRuntime();
+			RestoreAll();
 			return;
 		}
 
 		if (player!.IsInventoryOpened)
 		{
-			_commands?.Clear();
+			RestoreAll();
 			_nextRefresh = 0f;
 			return;
 		}
 
-		var camera = state.Camera != null ? state.Camera : Camera.main;
-		if (camera == null || !EnsureCommandBuffer(camera))
-		{
-			ResetRuntime();
+		if (!EnsureShader())
 			return;
-		}
 
 		if (Time.unscaledTime < _nextRefresh)
 			return;
@@ -107,20 +111,15 @@ internal class Chams : ToggleFeature
 		ResetRuntime();
 	}
 
+	[UsedImplicitly]
 	private void OnDestroy()
 	{
 		ResetRuntime();
 	}
 
-	public RoleSetting RoleFor(string key) => RoleCatalog.Resolve(RoleColors, ref _roleIndex, key);
-
 	private void Rebuild(GameStateSnapshot state, Player player)
 	{
-		var commands = _commands;
-		if (commands == null)
-			return;
-
-		commands.Clear();
+		_wanted.Clear();
 		_usedStyles.Clear();
 		var origin = player.Transform.position;
 
@@ -134,47 +133,41 @@ internal class Chams : ToggleFeature
 			if (!role.Enabled)
 				continue;
 
-			var visible = role.Visible;
-			var occluded = role.Occluded;
-			visible.a = Opacity;
-			occluded.a = Opacity;
+			var body = hostile.PlayerBody;
+			if (body == null)
+				continue;
 
-			var style = StyleFor($"player:{roleKey}", visible, occluded);
-			DrawPlayer(commands, hostile, style);
+			_rendererBuffer.Clear();
+
+			try
+			{
+				body.GetRenderersNonAlloc(_rendererBuffer);
+			}
+			catch
+			{
+				continue;
+			}
+
+			Paint(StyleFor("player:" + roleKey, role.Visible, role.Occluded));
 		}
 
 		if (ShowCorpses || ShowLoot)
-			DrawWorld(commands, origin);
+			PaintWorld(origin);
+
+		_released.Clear();
+		foreach (var renderer in _originals.Keys)
+		{
+			if (!_wanted.Contains(renderer))
+				_released.Add(renderer);
+		}
+
+		foreach (var renderer in _released)
+			Restore(renderer);
 
 		RemoveUnusedStyles();
 	}
 
-	private bool TooFar(Vector3 origin, Vector3 position)
-	{
-		return MaximumDistance > 0f && (position - origin).sqrMagnitude > MaximumDistance * MaximumDistance;
-	}
-
-	private void DrawPlayer(CommandBuffer commands, Player hostile, MaterialPair style)
-	{
-		_rendererBuffer.Clear();
-
-		var body = hostile.PlayerBody;
-		if (body == null)
-			return;
-
-		try
-		{
-			body.GetRenderersNonAlloc(_rendererBuffer);
-		}
-		catch
-		{
-			return;
-		}
-
-		DrawRenderers(commands, style);
-	}
-
-	private void DrawWorld(CommandBuffer commands, Vector3 origin)
+	private void PaintWorld(Vector3 origin)
 	{
 		var world = Comfort.Common.Singleton<GameWorld>.Instance;
 		if (world == null)
@@ -197,70 +190,185 @@ internal class Chams : ToggleFeature
 				continue;
 
 			var visible = isCorpse ? CorpseColor : LootColor;
-			var occluded = RoleCatalog.OccludedFrom(visible);
-			visible.a = Opacity;
-			occluded.a = Opacity;
 
-			var style = StyleFor(isCorpse ? "world:corpse" : "world:loot", visible, occluded);
 			_rendererBuffer.Clear();
 			lootItem.gameObject.GetComponentsInChildren(true, _rendererBuffer);
-			DrawRenderers(commands, style);
+			Paint(StyleFor(isCorpse ? "world:corpse" : "world:loot", visible, RoleCatalog.OccludedFrom(visible)));
 		}
 	}
 
-	private void DrawRenderers(CommandBuffer commands, MaterialPair style)
+	private void Paint(Style style)
 	{
-		_rendererIds.Clear();
-
 		foreach (var renderer in _rendererBuffer)
 		{
 			if (renderer == null || renderer is not SkinnedMeshRenderer && renderer is not MeshRenderer)
 				continue;
 
-			if (!renderer.enabled || !renderer.gameObject.activeInHierarchy || !_rendererIds.Add(renderer.GetInstanceID()))
+			if (!_wanted.Add(renderer))
 				continue;
 
-			var subMeshCount = SubMeshCount(renderer);
-			for (var subMesh = 0; subMesh < subMeshCount; subMesh++)
+			var ours = HoldsOurs(renderer);
+
+			if (!_originals.ContainsKey(renderer))
 			{
-				commands.DrawRenderer(renderer, style.Occluded, subMesh);
-				commands.DrawRenderer(renderer, style.Visible, subMesh);
+				if (ours)
+					continue;
+
+				_originals[renderer] = renderer.sharedMaterials;
 			}
+			else if (!ours)
+			{
+				_originals[renderer] = renderer.sharedMaterials;
+			}
+
+			var materials = MaterialsFor(renderer, style);
+			if (ours && Matches(materials))
+				continue;
+
+			renderer.sharedMaterials = materials;
+			DestroyCopies();
 		}
 	}
 
-	private static int SubMeshCount(Renderer renderer)
+	private bool HoldsOurs(Renderer renderer)
 	{
-		if (renderer is SkinnedMeshRenderer skinned && skinned.sharedMesh != null)
-			return skinned.sharedMesh.subMeshCount;
+		_materialBuffer.Clear();
+		renderer.GetSharedMaterials(_materialBuffer);
 
-		if (renderer is MeshRenderer)
+		foreach (var material in _materialBuffer)
 		{
-			var filter = renderer.GetComponent<MeshFilter>();
-			if (filter != null && filter.sharedMesh != null)
-				return filter.sharedMesh.subMeshCount;
+			if (material != null && (_ownMaterials.Contains(material) || material.name.StartsWith(MaterialPrefix, StringComparison.Ordinal)))
+				return true;
 		}
 
-		return renderer.sharedMaterials.Length;
+		return false;
 	}
 
-	private MaterialPair StyleFor(string key, Color visible, Color occluded)
+	private bool Matches(Material[] materials)
+	{
+		if (_materialBuffer.Count != materials.Length)
+			return false;
+
+		for (var i = 0; i < materials.Length; i++)
+		{
+			if (!ReferenceEquals(_materialBuffer[i], materials[i]))
+				return false;
+		}
+
+		return true;
+	}
+
+	private void DestroyCopies()
+	{
+		foreach (var material in _materialBuffer)
+		{
+			if (material != null && !_ownMaterials.Contains(material) && material.name.StartsWith(MaterialPrefix, StringComparison.Ordinal))
+				UnityEngine.Object.Destroy(material);
+		}
+
+		_materialBuffer.Clear();
+	}
+
+	private static Material[] MaterialsFor(Renderer renderer, Style style)
+	{
+		var subMeshes = SubMeshCount(renderer);
+		if (subMeshes <= 1)
+			return style.Single;
+
+		if (style.Multi.TryGetValue(subMeshes, out var materials))
+			return materials;
+
+		materials = new Material[subMeshes];
+		for (var i = 0; i < subMeshes; i++)
+			materials[i] = style.Always;
+
+		style.Multi[subMeshes] = materials;
+		return materials;
+	}
+
+	private void Restore(Renderer renderer)
+	{
+		if (!_originals.TryGetValue(renderer, out var original))
+			return;
+
+		_originals.Remove(renderer);
+
+		if (renderer == null)
+			return;
+
+		_materialBuffer.Clear();
+		renderer.GetSharedMaterials(_materialBuffer);
+		renderer.sharedMaterials = original;
+		DestroyCopies();
+	}
+
+	private void RestoreAll()
+	{
+		if (_originals.Count == 0)
+			return;
+
+		_released.Clear();
+		_released.AddRange(_originals.Keys);
+
+		foreach (var renderer in _released)
+			Restore(renderer);
+	}
+
+	private void ResetRuntime()
+	{
+		RestoreAll();
+
+		foreach (var style in _styles.Values)
+			DestroyStyle(style);
+
+		_styles.Clear();
+		_usedStyles.Clear();
+		_staleStyles.Clear();
+		_ownMaterials.Clear();
+		_originals.Clear();
+		_wanted.Clear();
+		_rendererBuffer.Clear();
+		_materialBuffer.Clear();
+		_nextRefresh = 0f;
+	}
+
+	private bool TooFar(Vector3 origin, Vector3 position)
+	{
+		return MaximumDistance > 0f && (position - origin).sqrMagnitude > MaximumDistance * MaximumDistance;
+	}
+
+	private bool EnsureShader()
+	{
+		_shader ??= Shader.Find("Hidden/Internal-Colored");
+		return _shader != null;
+	}
+
+	private Style StyleFor(string key, Color visible, Color occluded)
 	{
 		_usedStyles.Add(key);
 
+		visible.a = Opacity;
+		occluded.a = Opacity;
+
 		if (!_styles.TryGetValue(key, out var style))
 		{
-			style = new MaterialPair
+			style = new Style
 			{
-				Visible = CreateMaterial(_shader!, $"RavenChamVisible:{key}", CompareFunction.LessEqual),
-				Occluded = CreateMaterial(_shader!, $"RavenChamOccluded:{key}", CompareFunction.Greater)
+				Visible = CreateMaterial(_shader!, MaterialPrefix + "Visible:" + key, CompareFunction.LessEqual),
+				Occluded = CreateMaterial(_shader!, MaterialPrefix + "Occluded:" + key, CompareFunction.Greater),
+				Always = CreateMaterial(_shader!, MaterialPrefix + "Always:" + key, CompareFunction.Always)
 			};
 
+			style.Single = [style.Visible, style.Occluded];
+			_ownMaterials.Add(style.Visible);
+			_ownMaterials.Add(style.Occluded);
+			_ownMaterials.Add(style.Always);
 			_styles[key] = style;
 		}
 
 		style.Visible.color = visible;
 		style.Occluded.color = occluded;
+		style.Always.color = occluded;
 		return style;
 	}
 
@@ -276,66 +384,25 @@ internal class Chams : ToggleFeature
 
 		foreach (var key in _staleStyles)
 		{
-			DestroyStyle(_styles[key]);
+			var style = _styles[key];
+			_ownMaterials.Remove(style.Visible);
+			_ownMaterials.Remove(style.Occluded);
+			_ownMaterials.Remove(style.Always);
+			DestroyStyle(style);
 			_styles.Remove(key);
 		}
 	}
 
-	private bool EnsureCommandBuffer(Camera camera)
-	{
-		_shader ??= Shader.Find("Hidden/Internal-Colored");
-		if (_shader == null)
-			return false;
-
-		if (_camera == camera && _commands != null)
-			return true;
-
-		ReleaseCommandBuffer();
-
-		_commands = new CommandBuffer { name = "RavenX Chams" };
-		camera.AddCommandBuffer(RenderEvent, _commands);
-		_camera = camera;
-		_nextRefresh = 0f;
-		return true;
-	}
-
-	private void ResetRuntime()
-	{
-		ReleaseCommandBuffer();
-
-		foreach (var style in _styles.Values)
-			DestroyStyle(style);
-
-		_styles.Clear();
-		_usedStyles.Clear();
-		_staleStyles.Clear();
-		_rendererIds.Clear();
-		_rendererBuffer.Clear();
-		_nextRefresh = 0f;
-	}
-
-	private void ReleaseCommandBuffer()
-	{
-		if (_camera != null && _commands != null)
-			_camera.RemoveCommandBuffer(RenderEvent, _commands);
-
-		if (_commands != null)
-		{
-			_commands.Clear();
-			_commands.Release();
-			_commands = null;
-		}
-
-		_camera = null;
-	}
-
-	private static void DestroyStyle(MaterialPair style)
+	private static void DestroyStyle(Style style)
 	{
 		if (style.Visible != null)
 			UnityEngine.Object.Destroy(style.Visible);
 
 		if (style.Occluded != null)
 			UnityEngine.Object.Destroy(style.Occluded);
+
+		if (style.Always != null)
+			UnityEngine.Object.Destroy(style.Always);
 	}
 
 	private static Material CreateMaterial(Shader shader, string name, CompareFunction zTest)
@@ -353,5 +420,20 @@ internal class Chams : ToggleFeature
 		material.SetInt("_ZWrite", 0);
 		material.SetInt("_ZTest", (int)zTest);
 		return material;
+	}
+
+	private static int SubMeshCount(Renderer renderer)
+	{
+		if (renderer is SkinnedMeshRenderer skinned && skinned.sharedMesh != null)
+			return skinned.sharedMesh.subMeshCount;
+
+		if (renderer is MeshRenderer)
+		{
+			var filter = renderer.GetComponent<MeshFilter>();
+			if (filter != null && filter.sharedMesh != null)
+				return filter.sharedMesh.subMeshCount;
+		}
+
+		return 1;
 	}
 }

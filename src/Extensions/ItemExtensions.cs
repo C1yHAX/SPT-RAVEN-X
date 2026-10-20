@@ -14,6 +14,11 @@ public static class ItemExtensions
 		return item?.Template != null;
 	}
 
+	public static bool IsGrenade(this Item? item)
+	{
+		return item is Ammo { AmmoTemplate.ammoType: "grenade" };
+	}
+
 	public static bool IsFiltered(this Item item)
 	{
 		if (string.IsNullOrEmpty(item.TemplateId))

@@ -95,10 +95,17 @@ internal class Aimbot : HoldFeature
 		if (!localPlayer.IsYourPlayer)
 			return true;
 
-		var customSpeedFactor = feature.GetShotSpeedFactor();
+		var customSpeedFactor = (ammo as Item).IsGrenade() ? 1f : feature.GetShotSpeedFactor();
 		speedFactor *= customSpeedFactor;
 
-		direction = (feature.ResolveAimPoint(feature._silentAimTarget.position, origin, speedFactor) - origin).normalized;
+		var speed = feature._muzzleVelocity * customSpeedFactor;
+		if (ammo is Ammo round)
+		{
+			feature._ammoTemplate = round.AmmoTemplate;
+			speed = round.InitialSpeed * speedFactor;
+		}
+
+		direction = (feature.ResolveAimPoint(feature._silentAimTarget.position, origin, speed) - origin).normalized;
 
 		return true;
 	}
@@ -175,9 +182,8 @@ internal class Aimbot : HoldFeature
 		return factor;
 	}
 
-	private Vector3 ResolveAimPoint(Vector3 targetPosition, Vector3 origin, float speedFactor)
+	private Vector3 ResolveAimPoint(Vector3 targetPosition, Vector3 origin, float speed)
 	{
-		var speed = _muzzleVelocity * Mathf.Max(0.01f, speedFactor);
 		if (speed <= 0f || float.IsNaN(speed) || float.IsInfinity(speed))
 			return targetPosition;
 
@@ -322,7 +328,7 @@ internal class Aimbot : HoldFeature
 			return;
 
 		var origin = player.Fireport.position;
-		AimAtPosition(player, ResolveAimPoint(nearestTarget.position, origin, GetShotSpeedFactor()), Smoothness);
+		AimAtPosition(player, ResolveAimPoint(nearestTarget.position, origin, _muzzleVelocity * GetShotSpeedFactor()), Smoothness);
 	}
 
 	private bool TryGetNearestTarget([NotNullWhen(true)] out Player? localPlayer, [NotNullWhen(true)] out Camera? camera, [NotNullWhen(true)] out Transform? nearestTarget)

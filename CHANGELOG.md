@@ -1,5 +1,29 @@
 # Changelog
 
+## 1.4.2
+
+### Fixed
+
+- **Chams were invisible.** Since 1.3.0 they were drawn in a separate camera pass
+  that Tarkov never renders, so switching them on showed nothing. They colour the
+  characters themselves again, and every material they replace is put back as
+  soon as the option is off, the inventory opens, the target dies or the raid
+  ends.
+- **Magic bullets missed at range.** The aim point counted the weapon's velocity
+  bonus twice, so the drop was predicted for the wrong speed whenever the barrel
+  or muzzle device changes muzzle velocity. It now uses the round that is
+  actually fired.
+- **Wall shots gave up after a few walls.** The game only carries a bullet through
+  about a dozen surfaces, and every wall counts twice, once going in and once
+  coming out. Your own shots are no longer limited.
+- **Grenade launcher rounds went off again at every wall** behind the first one
+  while wall shots were on. They are left to the game now and explode once,
+  where they hit.
+- **Your own grenade could hurt you through cover** while wall shots were on.
+  Your own shots and their fragments never hit you now.
+- **Silent aim fired grenade rounds too fast to arm**, so they hit without
+  exploding. Grenade rounds keep their normal speed.
+
 ## 1.4.1
 
 ### Fixed

@@ -1,5 +1,6 @@
 using System.Diagnostics.CodeAnalysis;
 using EFT.Ballistics;
+using RavenX.Extensions;
 using JetBrains.Annotations;
 using UnityEngine;
 
@@ -22,6 +23,7 @@ internal class WallShoot : ToggleFeature
 			return true;
 
 		shot.PenetrationPower = Mathf.Max(shot.PenetrationPower, 1000f);
+		shot.DeviationChance = Mathf.Max(shot.DeviationChance, 1f);
 		__result = true;
 		return false;
 	}
@@ -47,12 +49,22 @@ internal class WallShoot : ToggleFeature
 		__result = false;
 		return false;
 	}
+
+	[UsedImplicitly]
+	[SuppressMessage("ReSharper", "InconsistentNaming")]
+	protected static void IsHitIgnoredPostfix(Shot __instance, RaycastHit hit, ref bool __result)
+	{
+		if (__result || !Applies(__instance))
+			return;
+
+		__result = __instance.Player.HasBodyPartCollider(hit.collider);
+	}
 #pragma warning restore IDE0060
 
-	private static bool Applies(Shot? shot)
+	private static bool Applies([NotNullWhen(true)] Shot? shot)
 	{
 		var feature = FeatureFactory.GetFeature<WallShoot>();
-		return feature is { Enabled: true } && shot?.Player?.iPlayer is { IsYourPlayer: true };
+		return feature is { Enabled: true } && shot?.Player?.iPlayer is { IsYourPlayer: true } && !shot.Ammo.IsGrenade();
 	}
 
 	protected override void UpdateWhenEnabled()
@@ -66,6 +78,7 @@ internal class WallShoot : ToggleFeature
 			HarmonyPrefix(harmony, typeof(Shot), "IsBulletFragmented", nameof(ShotResultPrefix));
 			HarmonyPrefix(harmony, typeof(Shot), nameof(Shot.CheckTrajectoryDeviationChance), nameof(ShotResultPrefix));
 			HarmonyPrefix(harmony, typeof(Shot), nameof(Shot.IsShotDeflectedByHeavyArmor), nameof(ShotResultPrefix));
+			HarmonyPostfix(harmony, typeof(Shot), "IsHitIgnored", nameof(IsHitIgnoredPostfix), [typeof(RaycastHit)]);
 		});
 	}
 }

@@ -6,7 +6,7 @@ using RavenX;
 using JetBrains.Annotations;
 using UnityEngine.SceneManagement;
 
-[BepInPlugin(PluginId, "RavenX", "1.4.1")]
+[BepInPlugin(PluginId, "RavenX", "1.4.2")]
 [UsedImplicitly]
 public class RavenXPlugin : BaseUnityPlugin
 {
